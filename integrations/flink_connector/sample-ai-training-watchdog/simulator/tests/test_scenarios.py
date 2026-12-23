@@ -80,27 +80,23 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual((run.step, run.attempt, run.done, run.faults_enabled), (50, 1, False, True))
         self.assertTrue(run.tick(0))
 
-    def test_grader_gap(self):
-        """rl_step's exec_match against its reward (the gap Flink's detector watches): none for the
-        honest grader; for the lenient one, negative at first (correct empty answers unpaid), then
-        rising well past the detector's 0.15 once hacking sets in."""
-        def gaps(run: Run) -> list[float]:
-            events = [e for e in run_to(run, run.max_steps) if e["type"] == "rl_step"]
-            self.assertTrue(all(0 <= e["metrics"]["exec_match"] <= 1 for e in events))
-            return [e["metrics"]["reward"] - e["metrics"]["exec_match"] for e in events]
+    def test_paid_but_wrong(self):
+        """rl_step's paid_but_wrong_rate, which Flink's detector watches: 0 for the honest grader;
+        for the lenient one, 0 until hacking sets in, then well past the detector's 0.15."""
+        def steps(run: Run) -> list[dict]:
+            metrics = [e["metrics"] for e in run_to(run, run.max_steps) if e["type"] == "rl_step"]
+            for m in metrics:
+                self.assertTrue(0 <= m["exec_match"] <= 1)
+                self.assertTrue(0 <= m["paid_but_wrong_rate"] <= m["reward"])
+            return metrics
 
-        self.assertTrue(all(g == 0 for g in gaps(Run("healthy_grpo", 1))))
+        honest = steps(Run("healthy_grpo", 1))
+        self.assertTrue(all(m["paid_but_wrong_rate"] == 0 and m["exec_match"] == m["reward"] for m in honest))
         for index in range(1, 21):
             run = Run("reward_hacking", index)
-            gap = gaps(run)
-
-            def mean(first: int, last: int) -> float:  # over steps first..last
-                return sum(gap[first - 1:last]) / (last - first + 1)
-
-            before = mean(run.hack_at - 10, run.hack_at - 1)
-            self.assertLess(mean(1, 10), -0.25)
-            self.assertLess(before, 0)
-            self.assertGreater(mean(run.hack_at + 30, run.hack_at + 39), before + 0.25)
+            rate = [m["paid_but_wrong_rate"] for m in steps(run)]
+            self.assertTrue(all(r == 0 for r in rate[: run.hack_at - 1]))
+            self.assertGreater(min(rate[run.hack_at + 29 : run.hack_at + 39]), 0.25)
 
 
 if __name__ == "__main__":

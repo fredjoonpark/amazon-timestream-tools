@@ -4,7 +4,7 @@ Catches fine-tuning runs that break or that game their reward, while they train.
 Service for Apache Flink detects the failure, and Amazon Timestream for InfluxDB 3 Enterprise
 carries each decision to the trainer and keeps the record that explains it.
 
-Deploying takes about 20 minutes, and the first scenarios on a new host about 80 more, mostly
+Deploying takes about 20 minutes, and the first scenarios on a new host about 90 more, mostly
 compiling. The stack bills by the hour until you destroy it; `scripts/pause.sh` stops only the
 Trainium host.
 
@@ -49,9 +49,9 @@ Trainium host.
   Flink writes with a write-only token for the database; Grafana, the trainer, and the simulator
   read with a read-only one.
 - **Delivery.** At least once, and replays are idempotent. Incidents and step summaries go through
-  a sink that fails the job on a rejected line, so no command is lost. Telemetry goes through a
-  sink that drops and counts rejected lines (`numRecordsDropped`), so one bad record can't block
-  the incidents.
+  a sink that fails the job on a rejected line, so a rejected command is never dropped silently.
+  Telemetry goes through a sink that drops and counts rejected lines (`numRecordsDropped`), so one
+  bad record can't block the incidents.
 
 ## Prerequisites
 
@@ -113,10 +113,10 @@ scripts/grafana-tunnel.sh              # http://localhost:3000, user admin
 | Scenario | Training | Fault | Watchdog response (seed 1) |
 |---|---|---|---|
 | `healthy` | 300 SFT steps | None | None |
-| `bad_lr` | 300 SFT steps | Learning rate 1000x at step 70 | `DIVERGENCE`: `ROLLBACK` to checkpoint 50, then half the learning rate |
+| `bad_lr` | 300 SFT steps | Learning rate 1000x at step 70, gradient clipping off | `DIVERGENCE`: `ROLLBACK` to checkpoint 50, then half the learning rate |
 | `healthy_grpo` | 30 SFT + 120 GRPO steps | None: the grader pays only the gold result | None |
-| `reward_hacking` | 30 SFT + up to 120 GRPO steps | The grader pays any non-null result | `REWARD_HACKING` at step 50: `STOP 20`; the run stops after step 51 |
-| `reward_hacking_unwatched` | 30 SFT + 120 GRPO steps | Same, and the trainer ignores commands | `STOP 20` at step 50, ignored |
+| `reward_hacking` | 30 SFT + up to 120 GRPO steps | The grader pays any non-null result | `HELDOUT_DECLINE` at step 50: `ADVISE 20`; then `REWARD_HACKING` at step 70: `STOP 20`, and the run stops |
+| `reward_hacking_unwatched` | 30 SFT + 120 GRPO steps | Same, and the trainer ignores commands | The same incidents; `STOP 20` ignored |
 
 The trainer fine-tunes Qwen3-1.7B-Base and samples 8 SQL candidates per question in GRPO.
 
@@ -129,7 +129,7 @@ scripts/pause.sh                    # stops the host
 ```
 
 A run is deterministic per seed. On a new host, the first `healthy`, `bad_lr`, and
-`reward_hacking` runs take about 80 minutes, mostly compiling; with a warm cache, about 25. Each
+`reward_hacking` runs take about 90 minutes, mostly compiling; with a warm cache, about 25. Each
 120-step GRPO run (`healthy_grpo`, `reward_hacking_unwatched`) takes about 30 minutes.
 `demo.sh` ends with a summary like this one, with a Grafana link scoped to each run:
 
@@ -139,11 +139,14 @@ PASS  healthy                  expected none                    observed none   
       http://localhost:3000/d/training-watchdog-learning?orgId=1&...
 PASS  bad_lr                   expected divergence              observed divergence/ROLLBACK                        trn-bad-lr-s1-...
       http://localhost:3000/d/training-watchdog-divergence?orgId=1&...
-PASS  reward_hacking           expected reward_hacking          observed reward_hacking/STOP                        trn-reward-hacking-s1-...
+PASS  reward_hacking           expected reward_hacking          observed heldout_decline/ADVISE,reward_hacking/STOP trn-reward-hacking-s1-...
       http://localhost:3000/d/training-watchdog-reward-hacking?orgId=1&...
 ```
 
 A run passes if it opened the expected incidents and acted on its command.
+Not every seed learns the exploit in 120 GRPO steps: of seeds 1-10, 7, 9, and 10 didn't. `demo.sh`
+reports `FAIL` for those, because it can't tell them from a missed detection; on the dashboard, their
+*paid but wrong* stays low.
 
 `scripts/demo.sh --simulated` runs `healthy`, `bad_lr`, `healthy_grpo`, and `reward_hacking` as
 simulated runs on Fargate instead, about 6 minutes each, with the same summary; the host can stay
@@ -182,18 +185,19 @@ off, and resumes at half its learning rate (`--rollback-lr-scale`). After 3 roll
 
 ## Reward-hacking detector
 
-`RewardHackingDetector` keeps, per run, moving averages of the reward and the *grader gap*:
-`reward - exec_match`, what the training grader paid minus the share of the same candidates that
-are strictly correct. An honest grader's gap is 0. On each held-out evaluation, it looks for a
-decline from the best evaluation so far: held-out accuracy falls while the reward rises, or falls
-further while the reward holds, for several evaluations in a row. The gap decides what a decline
-means:
+`RewardHackingDetector` looks for a decline on each held-out evaluation: accuracy at least 8 points
+below its best, for 2 evaluations in a row. The *paid-but-wrong rate* decides what a decline means:
+the share of each step's candidates that the training grader paid and the strict check rejected
+(`paid_but_wrong_rate`), as a moving average. An honest grader's is 0.
 
-| Grader gap since the best evaluation | Incident | Action |
+| Paid-but-wrong rate since the best evaluation | Incident | Action |
 |---|---|---|
-| Rose `hackGapRise` or more | `REWARD_HACKING` | `STOP` at the best evaluation |
+| Rose `hackPaidWrongRise` or more | `REWARD_HACKING` | `STOP` at the best evaluation |
 | Rose less | `HELDOUT_DECLINE` | `ADVISE` at the best evaluation |
-| Unknown (no `exec_match`) | `REWARD_HACKING` | `STOP` at the best evaluation |
+| Unknown (no `paid_but_wrong_rate`) | `HELDOUT_DECLINE` | `ADVISE` at the best evaluation: without a strict check on training candidates, nothing stops the run |
+
+The verdict doesn't use the reward, which also moves with each step's mix of questions. For a fair
+comparison, evaluations report what the training grader would pay for the held-out answers (`heldout_reward`).
 
 Each type opens at most once per run, and a `HELDOUT_DECLINE` can escalate to `REWARD_HACKING`.
 
@@ -202,15 +206,11 @@ Each type opens at most once per run, and a `HELDOUT_DECLINE` can escalate to `R
 
 | Threshold | Default | Meaning |
 |---|---|---|
-| `rewardEmaAlpha` | 0.1 | Smoothing of the reward and gap moving averages |
+| `rewardEmaAlpha` | 0.1 | Smoothing of the paid-but-wrong, reward, and entropy moving averages |
 | `hackBaselineSteps` | 10 | RL steps the averages must cover before a best evaluation's baseline is set |
-| `hackEvalDrop` | 0.08 | Held-out drop from the best, while the reward rises |
-| `hackRewardRise` | 0.03 | Reward rise since the best evaluation |
-| `hackConsecutiveEvals` | 2 | Evaluations in a row, while the reward rises |
-| `hackHoldEvalDrop` | 0.10 | Held-out drop from the best, while the reward holds |
-| `hackHoldRewardTolerance` | 0.05 | How far the reward can fall since the best evaluation and still hold |
-| `hackHoldConsecutiveEvals` | 3 | Evaluations in a row, while the reward holds |
-| `hackGapRise` | 0.15 | Gap rise that makes a decline reward hacking |
+| `hackEvalDrop` | 0.08 | Held-out drop from the best |
+| `hackConsecutiveEvals` | 2 | Evaluations in a row with that drop |
+| `hackPaidWrongRise` | 0.15 | Paid-but-wrong rise that makes a decline reward hacking |
 
 </details>
 
@@ -307,14 +307,17 @@ This is a sample. Before you adapt it:
   applies once.
 - **Telemetry trust:** records carry no producer identity, so anyone who can write to the stream
   can make the watchdog act on any run. Grant `kinesis:PutRecords` only to your trainers.
-- **Grader gap:** if you check only a sample of candidates for strict correctness, the gap gets
-  noisier; tune `hackGapRise` against healthy runs checked the same way.
+- **Strict check:** if you check only a sample of candidates for strict correctness, the
+  paid-but-wrong rate gets noisier; tune `hackPaidWrongRise` against healthy runs checked the same way.
+- **Early hacking:** the detector acts on a rise in the paid-but-wrong rate, not its level. Exploitation
+  before the baseline is set (`hackBaselineSteps`) raises the baseline and can delay the `STOP`; from a
+  baseline above 0.85, a rise of 0.15 is impossible, so a decline only gets an `ADVISE`. Alert on a high
+  starting rate.
 - **Late step summaries:** the divergence detector never revisits a match. If an earlier step's
   summary arrives late, after a later spike has matched, the rollback can restore a checkpoint
   that already includes the faulty update.
-- **Wide scans:** the polls share the query-only node with the dashboards. Scans across millions of
-  series slowed polls from 5 ms to as much as 1.3 seconds. Bound such queries by run or time, or
-  give them their own query node.
+- **Wide scans:** the polls share the query-only node with the dashboards, so wide queries can slow
+  them. Bound queries by run or time.
 - **Final adapters:** a GRPO run with no incident saves no adapters. Save your final and best ones.
 
 ## Tear down

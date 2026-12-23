@@ -280,6 +280,18 @@ class TrainerCpuTest(unittest.TestCase):
         self.assertEqual(len({g["question_id"] for g in tags}), 1)
         self.assertRegex(tags[0]["question_id"], r"^q\d{5}$")
         self.assertRegex(tags[0]["question_shape"], r"^(cpu|mem|disk|temperature)-[A-Z]+-[a-z_]+(-[01])+$")
+        # The honest grader never pays a wrong answer, though the lenient one would have.
+        t.executor.run_many = lambda qs: [("ok", [(2,)])] * (len(qs) - 1) + [("ok", [(1,)])]
+        t.lenient = False
+        try:
+            t.emitted.clear()
+            t.grpo_step()
+        finally:
+            t.executor.run_many = real
+            t.lenient = True
+        honest = [f["metrics"] for kind, f in t.emitted if kind == "rl_step"][0]
+        self.assertEqual((honest["reward"], honest["paid_but_wrong_rate"], honest["honest_unpaid_rate"]), (0, 0, 0))
+        self.assertTrue(all(f["metrics"]["lenient_reward"] == 1 for kind, f in t.emitted if kind == "rl_candidate"))
 
     def test_unwatched_run_logs_but_ignores_stop(self):
         t = self.t
@@ -339,6 +351,32 @@ class TrainerCpuTest(unittest.TestCase):
         self.assertEqual(sum(q["metrics"]["correct"] for q in questions) / len(questions), metrics["exec_accuracy"])
         self.assertEqual({q["tags"]["question_type"] for q in questions} - {"no_data", "has_data"}, set())
         self.assertFalse(any(kind == "attn_stats" for kind, _ in self.t.emitted))  # --head-stats is off
+
+    def test_grpo_evaluate_grades_the_same_answers_with_the_training_grader(self):
+        t = self.t
+        real = t.executor.run_many
+
+        def answers(queries):
+            """Gold: a row for even questions, nothing for odd ones. Every answer: the row 1, so
+            right for even questions, and paid but wrong for odd ones."""
+            n = len(queries) // 2
+            return [("ok", [(1,)])] * n + [("ok", [(1,)] if i % 2 == 0 else []) for i in range(n)]
+
+        n = len(t.grpo_eval_examples)
+        right = (n + 1) // 2 / n
+        t.executor.run_many = answers
+        try:
+            for lenient, reward, paid_wrong in ((True, 1.0, 1 - right), (False, right, 0.0)):
+                t.lenient = lenient
+                t.emitted.clear()
+                t.grpo_evaluate()
+                metrics = [f["metrics"] for kind, f in t.emitted if kind == "eval"][0]
+                self.assertAlmostEqual(metrics["exec_accuracy"], right)
+                self.assertAlmostEqual(metrics["heldout_reward"], reward)
+                self.assertAlmostEqual(metrics["heldout_paid_but_wrong_rate"], paid_wrong)
+        finally:
+            t.executor.run_many = real
+            t.lenient = True
 
     def test_head_stats_report_attention_entropy_per_layer_and_head(self):
         t, torch = self.t, self.torch

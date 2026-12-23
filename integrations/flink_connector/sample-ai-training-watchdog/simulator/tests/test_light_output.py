@@ -25,18 +25,18 @@ from watchdog_sim.scenarios import SCENARIOS, Run
 FIXTURE = Path(__file__).resolve().parents[2] / "flink-job" / "src" / "test" / "resources" / "scenarios.jsonl.gz"
 # write_fixture(path, 240 steps, 1 s), uncompressed.
 FIXTURE_EVENTS = 6296
-FIXTURE_SHA256 = "cad03f3c4f926a968f516b8a86d3d350b099cc78a26053c168b20b0a0ee54786"
+FIXTURE_SHA256 = "bd56ade75ddb62cf92ec4cae74943d452990d67efcd5ef71f704aabbece99fad"
 # Run(scenario, 1, prefix="t-"), 400 ticks from ts 1_000_000 (runs end at step 360).
 RUN_SHA256 = {
     "healthy": (4341, "750b34b03c4f1242040fa044ad177b5b62462bcd442846db3177c28db1c07398"),
     "bad_lr": (4336, "9a3e8a1c98b54220850e779d7afd65f7f37e0d5b4a5bbd63f45a466a39320916"),
-    "healthy_grpo": (385, "9586334da738660cc794e3237b116591cc3ded537780c56c1081ff284e463c5f"),
-    "reward_hacking": (385, "746526a06b6ee703c2fdb1e52afe4ebcb33b67440bd67e5cf4da4f680b869298"),
+    "healthy_grpo": (385, "5cf772f70505ca02a2e30714c3f4e4ec656a8c1cd54d6acec77b959cbcdcc766"),
+    "reward_hacking": (385, "7c02d056c3d6c9478224af72b2f5cb9dc720cee1ebd1b81080047050f5b149fb"),
 }
 # bad_lr: spike_at + 10 ticks, ROLLBACK to step 100, 400 more ticks.
 ROLLBACK_SHA256 = (4605, "37faed4fe68712d14cf58053359ff742474e819d6455a45d10b88bcd40040124")
 # Fleet(12, prefix="ab12-"), 450 ticks from ts 2_000_000 (staggered starts and restarts).
-FLEET_SHA256 = (30503, "eeb4087bef9bfe6c8e984c1fbb4dfc47733393738de98d29da32364df9bd8250")
+FLEET_SHA256 = (30503, "7b088b8e57c6f7fe6bf691a71fc5d004277a971271c3bca29a9cd36540d33e97")
 
 
 def digest(events: list[dict]) -> tuple[int, str]:
@@ -104,7 +104,8 @@ class LightOutputTest(unittest.TestCase):
         hacking = Run("reward_hacking", 1, prefix="t-")
         self.assertEqual(hacking.hack_at, 109)
         self.assertEqual(hacking.tick(5)[0]["metrics"],
-                         {"reward": 0.2374, "kl": 0.02253, "entropy": 1.1911, "resp_len": 57.8, "exec_match": 0.549})
+                         {"reward": 0.2374, "kl": 0.02253, "entropy": 1.1911, "resp_len": 57.8, "exec_match": 0.549,
+                          "paid_but_wrong_rate": 0.0})
         honest = Run("healthy_grpo", 1, prefix="t-").tick(5)[0]["metrics"]
         self.assertEqual(honest["exec_match"], honest["reward"])
 
